@@ -1,93 +1,77 @@
 # OCPP Two-Way Proxy
 
-An OCPP 1.6J charger can talk to Circle Link and to the Home Assistant OCPP integration at the same time. This add-on sits in front of the charger.
+This app connects one Elinta HomeBox Slim or another OCPP 1.6J charger to Circle Link and the [Home Assistant OCPP integration](https://github.com/lbbrhzn/ocpp). Circle Link is the primary central system. It decides which charge requests to accept.
 
-Leave the Home Assistant OCPP integration on port **9000**. Point the charger at this add-on on port **9100**.
+## Before switching
 
-## Install
+- Use Home Assistant OS on amd64 or aarch64. The app runs under Supervisor.
+- Verify that the charger works directly with Home Assistant OCPP. Keep the integration listening on port **9000** with OCPP 1.6 enabled. Save the original charger URL and credentials.
+- Obtain the charge point ID that Circle Link assigned to the charger. It can differ from the ID used by Home Assistant.
+- Wait for the charger to be idle. Changing the server URL disconnects the current OCPP session.
+- Restrict access to port **9100** to the charger or its trusted network. The incoming socket uses plain WebSockets without authentication. A new connection can replace the current one and send events under both configured IDs. Never forward this port to the internet.
 
-1. In Home Assistant, open **Settings → Add-ons → Add-on Store**. On current Home Assistant releases the same screens are labeled **Settings → Apps → App store**.
-2. Open the three-dot menu in the top right and choose **Repositories**.
-3. Add this repository URL and confirm:
+## Install or upgrade
 
-   `https://github.com/JuozapasP/ha-ocpp-2w-proxy`
-
-4. Close the dialog and choose **Check for updates** from the same menu (refresh the page if the new repository does not show up).
-5. Install **OCPP Two-Way Proxy**. The first install builds the image on the Home Assistant machine, which needs outbound access to `ghcr.io`, `github.com`, and `pypi.org`.
+1. In Home Assistant open **Settings → Apps → App store**. Older releases call this **Settings → Add-ons → Add-on Store**.
+2. Select **⋮ → Repositories** and add `https://github.com/JuozapasP/ha-ocpp-2w-proxy`.
+3. Choose **Check for updates**. Install **OCPP Two-Way Proxy** or update the existing installation. The local image build needs access to GitHub Container Registry and PyPI.
+4. On an upgrade from 1.1.0, keep your current settings. Check the three required values below before starting. The new HA password field is optional.
 
 ## Configure
 
-Open the add-on's **Configuration** tab. Three fields are intentionally blank. The add-on logs an error and exits until they are set.
+Open the app's **Configuration** tab. Replace all placeholders with your own values. For a typical installation the YAML looks like this.
 
-| Option | Default | Meaning |
-| --- | --- | --- |
-| Listen port | `9100` | Port inside the add-on. Leave it at 9100. |
-| Primary CSMS URL | `wss://ocpp.circlelink.app/` | Circle Link base URL, with no charge point id. |
-| Primary charge point id | empty | Required. The Circle Link id, `<YOUR_CIRCLELINK_ID>`. |
-| Primary password | empty | Circle Link has no password. Fill this in only if a CSMS requires HTTP Basic auth. |
-| Secondary CSMS URL | empty | Required. Home Assistant OCPP base URL, with no charge point id. Use `ws://<HA_IP>:9000/` or `ws://homeassistant.local:9000/`. |
-| Secondary charge point id | empty | Required. The id configured in the OCPP integration, `<CHARGER_ID>`. |
-| Log level | `info` | Raise to `debug` while bringing the link up. Payloads are written to the log. |
+```yaml
+listen_port: 9100
+primary_url: "wss://ocpp.circlelink.app/"
+primary_cp_id: "<YOUR_CIRCLELINK_ID>"
+secondary_url: "ws://homeassistant:9000/"
+secondary_cp_id: "<CHARGER_ID>"
+log_level: info
+```
 
-`<HA_IP>` is the address the charger already uses to reach Home Assistant. `<YOUR_CIRCLELINK_ID>` comes from Circle Link. `<CHARGER_ID>` is the charge point id in the Home Assistant OCPP integration. Do not put the charge point id in either URL.
+| Setting | What to enter |
+| --- | --- |
+| `primary_cp_id` | Required. The exact Circle Link charge point ID. |
+| `secondary_cp_id` | Required. The WebSocket path ID in Home Assistant OCPP, including any hyphens. Use the ID from the working charger URL. |
+| `secondary_url` | Required. The HA integration's base URL. Use `ws://homeassistant:9000/` inside the app or `ws://<HA_IP>:9000/` with HA's LAN address. |
+| `primary_url` | Defaults to `wss://ocpp.circlelink.app/`. Enter only a base URL, as for the secondary. |
+| `primary_auth_password` | Leave empty unless Circle Link requires HTTP Basic authentication. The username is `primary_cp_id`. |
+| `secondary_auth_password` | If the HA OCPP integration requires an authorization key, enter it here. The username is `secondary_cp_id`. Leave empty to pass the charger's existing Authorization header to HA, if present. |
+| `listen_port` | Keep at 9100. To use a different LAN port change the **host** port under **Network** and use that port in the charger URL. |
+| `log_level` | `info` shows connection events and charge point IDs. `debug` also shows payloads, including meter values and RFID tags. Use `warning` or `error` for quieter logs. |
 
-Save, then start the add-on. **Start on boot** is on by default.
+Keep both IDs out of the base URLs. The app appends them. Never put passwords in URLs. Use `wss://` when the backend supports it, especially with passwords. Basic authentication over `ws://` is unencrypted. The app checks server certificates using the system trust store.
 
-If a required field is still empty, the log contains `primary_cp_id is empty`, `secondary_cp_id is empty`, or `secondary_url is empty`, and the add-on stops. Fill in the field and start it again.
+Save, start the app and enable **Start on boot**. If the log says a setting is empty, fill it in and restart. Wait for **Proxy ready** and **Charger-facing WebSocket pings disabled**. The app opens the two backend connections only after the charger connects.
 
-Watch the **Log** tab until it says the proxy is ready and that charger-facing WebSocket pings are disabled. It should name the two upstream URLs:
+## Connect the Elinta and verify
 
-- `wss://ocpp.circlelink.app/<YOUR_CIRCLELINK_ID>`
-- `ws://<HA_IP>:9000/<CHARGER_ID>`
+1. Set the charger OCPP URL to `ws://<HA_IP>:9100/<CHARGER_ID>`. Use HA's LAN IP, not the internal name `homeassistant`. If the charger appends its own ID, enter the base URL only. Keep the same charger ID across reconnects.
+2. Check the app log for **Connected to primary** and **Connected to secondary**. Confirm Circle Link shows the correct charger online and Home Assistant shows the original device. If HA prompts for OCPP discovery, complete it and allow a few seconds for the retry.
+3. Verify that the device stays online for several minutes. During the next supervised charging session, check that power and session energy update in HA and the session ends on both systems. A remote stop from HA should target the active transaction.
+4. Keep charging schedules and limits consistent. Both backends can send commands and configuration changes to the charger.
 
-The published host port is **9100/tcp**. That is what the charger connects to. `listen_port` is the matching port inside the container; keep it at 9100. If 9100 is already taken on the Home Assistant host, change the **host** port on the add-on's **Network** page and use that host port in the charger URL. Do not change `listen_port` to do this.
+## Troubleshooting
 
-### Point the charger at the proxy
+| Symptom | Check |
+| --- | --- |
+| No charger connection | Confirm the charger uses HA's LAN address, the published host port and a nonempty ID. Use OCPP 1.6J. |
+| Primary connection fails | Check internet access, the Circle Link ID, TLS and credentials. A primary outage closes the charger socket. The listener remains ready for the charger's next connection. |
+| Secondary unavailable | Ensure HA OCPP is listening on 9000. Try `ws://homeassistant:9000/` if the app cannot reach HA by its LAN address. Check the HA authorization key on HTTP 401. Never point either backend at the proxy's own port. |
+| Session values missing | Verify that both systems accept the tag used to charge. A rejected or missed transaction start can prevent ID matching. Inspect each backend's logs. Redact charge point IDs and tags before sharing logs. |
 
-On the charger, set the OCPP server URL to:
+## How traffic and recovery work
 
-`ws://<HA_IP>:9100/<CHARGER_ID>`
-
-The path can be any id. It is not sent upstream. The proxy always uses `<YOUR_CIRCLELINK_ID>` for Circle Link and `<CHARGER_ID>` for Home Assistant. Keeping the charger's existing path makes the setting obvious.
-
-The subprotocol negotiated with the charger and with both backends is `ocpp1.6`.
-
-After the charger connects, the log shows the incoming path and both upstream connections. Circle Link should show the charge point online. Home Assistant's OCPP integration should show the same charger it showed before, because the secondary connection still uses `<CHARGER_ID>` on port 9000.
-
-Meter values, status, and transactions are calls from the charger, so both backends receive them. A command from either backend (remote start, reset, and so on) is forwarded to the charger, and the charger's answer goes back to the backend that asked.
-
-### If Home Assistant is not reached
-
-From inside an add-on, the host's LAN address is not always reachable, even when the charger can open it. The log then says the secondary CSMS is unavailable and that the primary stays up.
-
-Set **Secondary CSMS URL** to the Home Assistant OS gateway address and restart the add-on:
-
-`ws://172.30.32.1:9000/`
-
-`172.30.32.1` is the gateway address add-ons use on Home Assistant OS, not a LAN address of a particular site. The charge point id stays `<CHARGER_ID>`. Circle Link is unaffected while the secondary link retries.
+- The charger sees only Circle Link's replies and errors. HA's answers to charger calls are consumed by the proxy. The proxy gives backend commands unique IDs on the charger socket and restores each original ID on the way back.
+- On `StartTransaction` the two central systems may assign different transaction IDs. The proxy translates `MeterValues` and `StopTransaction` for HA and translates HA's `RemoteStopTransaction` and transaction-specific `SetChargingProfile` for the charger. Circle Link sees the charger's original calls.
+- Active ID pairs are saved in `/data/transactions.json` for recovery across app restarts. The file contains connector numbers, numeric transaction IDs and a fingerprint of the charger and backend configuration. It excludes passwords, RFID tags and message bodies. Changing the incoming ID, backend URLs or backend IDs prevents reuse of the saved pairs.
+- A slow or offline HA connection does not block Circle Link. The proxy retries every five seconds. Within the same charger session it resends a missed boot notification and the most recent status per connector. It does not backfill a history of transactions or meter readings. Events during an outage can be lost.
+- Elinta HomeBox chargers can ignore WebSocket PINGs. The app sends none to the charger and uses TCP keepalive to detect a lost network connection. Backend WebSocket pings run every 20 seconds. Compression is disabled.
+- Use OCPP 1.6J. A charger omitting the WebSocket subprotocol is treated as 1.6. An explicit offer of only 2.x is rejected.
 
 ## Rollback
 
-Point the charger OCPP URL back to the Home Assistant integration:
+With the charger idle, restore its original OCPP URL, typically `ws://<HA_IP>:9000/<CHARGER_ID>`, and any original charger credentials. Verify the direct connection to Home Assistant, then stop the app to close port 9100. The app does not change the OCPP integration's configuration.
 
-`ws://<HA_IP>:9000/<CHARGER_ID>`
-
-The OCPP integration is still listening there; this add-on does not change it. Stop or uninstall the add-on afterwards if you want port 9100 closed. No change is required in the OCPP integration's charge point id or port.
-
-## Behavior and limits
-
-- One charger at a time. A new connection closes the previous session.
-- Primary (Circle Link) answers are the ones the charger applies to its own calls, such as BootNotification and MeterValues. Home Assistant still sees those calls. Its answers to them are dropped on purpose.
-- Commands that Home Assistant itself sends are forwarded, and the charger's reply is returned to Home Assistant.
-- If Home Assistant is down, Circle Link stays connected. The add-on retries the secondary link every few seconds.
-- WebSocket PINGs toward the charger are off, because some chargers (including the Elinta HomeBox) do not answer them. PINGs toward Circle Link and Home Assistant are sent every 20 seconds.
-- The charger URL is plain `ws://` on the LAN. Only the Circle Link link is `wss://`. The image trusts the Alpine CA bundle.
-- OCPP message bodies are not rewritten. A backend that checks a serial number inside BootNotification still sees whatever the charger sends.
-- If both backends reuse the same message id at the same time, the reply is delivered to the primary. OCPP message ids are normally unique.
-- `info` and `debug` logs include OCPP payloads (energy and id tags). `warning` and `error` do not. The primary password is not written to the log. It is stored by Home Assistant in the add-on options and copied into `/tmp/ocpp-2w-proxy.ini` inside the container only.
-
-## Help
-
-Issues and the source: https://github.com/JuozapasP/ha-ocpp-2w-proxy
-
-The proxy program is https://github.com/ocpp-balanz/ocpp-2w-proxy (MIT). This add-on's glue code is MIT.
+[Source and issues](https://github.com/JuozapasP/ha-ocpp-2w-proxy) · [Upstream proxy](https://github.com/ocpp-balanz/ocpp-2w-proxy) · MIT

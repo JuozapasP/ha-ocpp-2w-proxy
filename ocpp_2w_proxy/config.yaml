@@ -1,6 +1,6 @@
 ---
 name: OCPP Two-Way Proxy
-version: "1.1.0"
+version: "1.2.0"
 slug: ocpp_2w_proxy
 description: Proxy one OCPP 1.6J charger to Circle Link and Home Assistant
 url: https://github.com/JuozapasP/ha-ocpp-2w-proxy/tree/main/ocpp_2w_proxy
@@ -22,10 +22,11 @@ options:
   secondary_cp_id: ""
   log_level: info
 schema:
-  listen_port: int
+  listen_port: "int(9100,9100)"
   primary_url: str
   primary_cp_id: str
   primary_auth_password: "password?"
   secondary_url: str
   secondary_cp_id: str
+  secondary_auth_password: "password?"
   log_level: "list(debug|info|warning|error)"

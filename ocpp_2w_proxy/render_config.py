@@ -1,10 +1,5 @@
 #!/usr/bin/env python3
-"""Write ocpp-2w-proxy.ini from the add-on's /data/options.json.
-
-The ini is the upstream project's config format, plus the keys added by
-patches/0001-ha-id-remap-and-pings.patch (separate charge point ids, ping
-intervals, and an optional primary password).
-"""
+"""Validate Home Assistant options and write the proxy's runtime INI."""
 
 from __future__ import annotations
 
@@ -33,7 +28,7 @@ _REQUIRED_HINTS = {
     ),
     "secondary_url": (
         "Set secondary_url to the Home Assistant OCPP base URL, for example "
-        "ws://<HA_IP>:9000/ or ws://homeassistant.local:9000/, with no charge "
+        "ws://<HA_IP>:9000/ or ws://homeassistant:9000/, with no charge "
         "point id, then restart the add-on."
     ),
 }
@@ -53,26 +48,48 @@ def _require_text(options: dict, key: str) -> str:
 
 
 def _check_base_url(url: str, key: str) -> None:
-    parts = urlsplit(url)
-    if parts.scheme not in ("ws", "wss") or not parts.hostname:
-        raise SystemExit(f"{key} must be a ws:// or wss:// URL, got {url!r}")
-    if parts.username or parts.password:
+    # Never echo URLs into logs. They may contain misplaced credentials.
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        raise SystemExit(f"{key} contains an invalid host or port") from None
+    if (
+        parts.scheme not in ("ws", "wss")
+        or not parts.hostname
+        or port == 0
+        or parts.netloc.endswith(":")
+        or not url.isprintable()
+        or any(c.isspace() or c in "<>\\" for c in url)
+    ):
+        raise SystemExit(f"{key} must be a valid ws:// or wss:// URL")
+    if parts.username is not None or parts.password is not None:
         raise SystemExit(
             f"{key} must not include a username or password. "
-            "Set primary_auth_password for the primary CSMS."
+            "Use the corresponding password field."
         )
-    if parts.query or parts.fragment:
+    if "?" in url or "#" in url:
         raise SystemExit(f"{key} must not include a query or fragment")
     if parts.path not in ("", "/"):
-        raise SystemExit(
-            f"{key} is the CSMS base URL. Leave the charge point id out of it "
-            f"(path {parts.path!r} is not allowed)."
-        )
+        raise SystemExit(f"{key} must be a base URL without a charge point ID or path")
 
 
 def _check_cp_id(cp_id: str, key: str) -> None:
-    if cp_id in (".", "..") or any(ord(char) < 32 or char in "/\\?# \t" for char in cp_id):
-        raise SystemExit(f"Invalid {key}: {cp_id!r}")
+    if cp_id in (".", "..") or any(
+        not char.isprintable() or char.isspace() or char in "/\\?#%<>" for char in cp_id
+    ):
+        raise SystemExit(f"Invalid {key}. Enter the plain charge point ID.")
+
+
+def _password(options: dict, key: str, cp_id: str) -> str:
+    value = options.get(key)
+    if value is None or value == "":
+        return ""
+    if not isinstance(value, str) or not value.isprintable() or value != value.strip():
+        raise SystemExit(f"{key} must be text without control characters or outer whitespace")
+    if ":" in cp_id:
+        raise SystemExit(f"{key} requires a charge point ID without a colon for Basic auth")
+    return value
 
 
 def render(options: dict) -> tuple[str, bool]:
@@ -98,13 +115,11 @@ def render(options: dict) -> tuple[str, bool]:
         raise SystemExit("log_level must be one of debug, info, warning, error")
     proxy_level = level.upper()
     # Cap the library loggers at INFO. websockets DEBUG prints HTTP headers,
-    # including an Authorization value when primary auth is set.
+    # including any Authorization values.
     ws_level = proxy_level if proxy_level in ("WARNING", "ERROR") else "INFO"
 
-    raw_password = options.get("primary_auth_password")
-    password = "" if raw_password is None else str(raw_password).strip()
-    if any(char in password for char in "\r\n\0"):
-        raise SystemExit("primary_auth_password contains a newline")
+    password = _password(options, "primary_auth_password", primary_cp_id)
+    secondary_password = _password(options, "secondary_auth_password", secondary_cp_id)
 
     parser = configparser.ConfigParser(interpolation=None)
     parser["logging"] = {
@@ -129,6 +144,8 @@ def render(options: dict) -> tuple[str, bool]:
     }
     if password:
         ext["server_auth_password"] = password
+    if secondary_password:
+        ext["secondary_auth_password"] = secondary_password
     parser["ext-server"] = ext
 
     buffer = StringIO()
@@ -171,10 +188,11 @@ def main(argv: list[str] | None = None) -> int:
     output = Path(args.output)
     output.write_text(rendered, encoding="utf-8")
     os.chmod(output, 0o600)
-    # The password stays in the ini. This line only says whether auth is on.
+    # Keep both secrets out of the add-on logs.
     print(
         f"Wrote proxy config listen_port={options.get('listen_port', PUBLISHED_PORT)} "
-        f"primary_auth={'on' if auth_enabled else 'off'}",
+        f"primary_auth={'on' if auth_enabled else 'off'} "
+        f"secondary_auth={'on' if options.get('secondary_auth_password') else 'off'}",
         flush=True,
     )
     return 0

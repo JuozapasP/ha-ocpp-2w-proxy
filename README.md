@@ -1,18 +1,34 @@
-# Home Assistant add-on: OCPP two-way proxy
+# Elinta HomeBox · OCPP two-way proxy for Home Assistant
 
-Add-on repository for proxying one OCPP 1.6J charger to two CSMS backends. The charger stays on the Home Assistant OCPP integration and also registers with Circle Link.
+Connect one OCPP 1.6J charger to Circle Link and the [Home Assistant OCPP integration](https://github.com/lbbrhzn/ocpp) at the same time. This Home Assistant OS app runs on **aarch64** and **amd64**.
 
-Add this URL in **Settings → Add-ons → Add-on Store → ⋮ → Repositories** (on current Home Assistant: **Settings → Apps → App store**):
+```text
+Elinta HomeBox Slim  ── ws://<HA_IP>:9100/<CHARGER_ID> ──►  Proxy
+                                                           ├─► Circle Link (wss, primary)
+                                                           └─► Home Assistant OCPP (port 9000)
+```
 
-`https://github.com/JuozapasP/ha-ocpp-2w-proxy`
+**Circle Link remains the authority for charging.** Only its replies reach the charger. Both backends can issue commands. The proxy matches their different transaction IDs so Home Assistant can track energy and send remote stop or transaction-specific charging profiles. WebSocket pings to the Elinta are disabled.
 
-The add-on is `ocpp_2w_proxy/`. Setup, the charger URL, and rollback are in [`ocpp_2w_proxy/DOCS.md`](ocpp_2w_proxy/DOCS.md).
+## Install or update
 
-The image installs [ocpp-2w-proxy](https://github.com/ocpp-balanz/ocpp-2w-proxy) at commit `5e02d2ce3becb4c334c57e21f386906376ff537c` and applies [`ocpp_2w_proxy/patches/0001-ha-id-remap-and-pings.patch`](ocpp_2w_proxy/patches/0001-ha-id-remap-and-pings.patch). Upstream cannot remap the two charge point ids, rejects a hyphen in `<CHARGER_ID>`, and leaves WebSocket pings on. Chargers that do not answer PINGs stay connected because the patch disables pings on the charger-facing socket only.
+1. In Home Assistant, open **Settings → Apps → App store → ⋮ → Repositories**. On older versions use **Settings → Add-ons → Add-on Store**.
+2. Add `https://github.com/JuozapasP/ha-ocpp-2w-proxy`. If already installed, use **Check for updates**.
+3. Install or update **OCPP Two-Way Proxy** while the charger is idle. Set `primary_cp_id`, `secondary_cp_id` and `secondary_url`. Keep the OCPP integration on port **9000**.
+4. Start the app. Change the charger URL to `ws://<HA_IP>:9100/<CHARGER_ID>`.
 
-`primary_cp_id`, `secondary_cp_id`, and `secondary_url` are blank in the add-on defaults. Fill them in before the first start. With those set, the proxy listens on `ws://<HA_IP>:9100/<CHARGER_ID>` and connects to:
+Read the [configuration, verification and rollback guide](ocpp_2w_proxy/DOCS.md) before switching. Keep port 9100 on a trusted LAN. If Circle Link is unavailable the charger must reconnect. The app does not switch authorization to Home Assistant.
 
-- `wss://ocpp.circlelink.app/<YOUR_CIRCLELINK_ID>` (primary, no password unless you set one)
-- `ws://<HA_IP>:9000/<CHARGER_ID>` (Home Assistant OCPP, left on port 9000)
+## Development
 
-`tests/test_proxy.py` applies the patch and checks id remap, OCPP routing, charger ping disable, optional Basic auth, and `wss://` against a local CA. Docker is not required to run it.
+The [runtime](ocpp_2w_proxy/ocpp-2w-proxy.py) is maintained here, based on [ocpp-balanz/ocpp-2w-proxy](https://github.com/ocpp-balanz/ocpp-2w-proxy/tree/5e02d2ce3becb4c334c57e21f386906376ff537c) under the [MIT license](ocpp_2w_proxy/UPSTREAM_LICENSE). The image copies the same source the tests run.
+
+Run the suite with Python 3.12 or 3.13 and the OpenSSL command-line tool available.
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install websockets==15.0.1 PyYAML
+.venv/bin/python -m unittest discover -s tests -v
+```
+
+The tests use loopback WebSockets, fake IDs, a temporary CA and simulated backends. They do not contact a charger, Home Assistant or Circle Link.

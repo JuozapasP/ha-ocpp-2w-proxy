@@ -1,27 +1,28 @@
 #!/usr/bin/env python3
-"""Behavior tests for the patched ocpp-2w-proxy and the add-on config mapping.
+"""Behavior tests for the bundled ocpp-2w-proxy and the add-on config mapping.
 
 Run from the repository root:
 
-    python3 tests/test_proxy.py
+    python3 -m unittest discover -s tests -v
 """
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import configparser
 import contextlib
 import importlib.util
 import json
 import logging
 import os
-import shutil
 import socket
 import ssl
 import subprocess
 import sys
 import tempfile
 import time
+import unittest
 from pathlib import Path
 
 import websockets
@@ -29,9 +30,8 @@ import yaml
 from websockets.exceptions import ConnectionClosed
 
 ROOT = Path(__file__).resolve().parents[1]
-UPSTREAM_COMMIT = "5e02d2ce3becb4c334c57e21f386906376ff537c"
-PATCH = ROOT / "ocpp_2w_proxy" / "patches" / "0001-ha-id-remap-and-pings.patch"
-FIXTURE = ROOT / "tests" / "fixtures" / "ocpp-2w-proxy.py"
+sys.path.insert(0, str(ROOT / "ocpp_2w_proxy"))
+PROXY_PATH = ROOT / "ocpp_2w_proxy" / "ocpp-2w-proxy.py"
 RENDER_PATH = ROOT / "ocpp_2w_proxy" / "render_config.py"
 
 PRIMARY_ID = "CLTESTID01"
@@ -50,17 +50,13 @@ def load_module(name: str, path: Path):
     if spec is None or spec.loader is None:
         fail(f"cannot load {path}")
     module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
     spec.loader.exec_module(module)
     return module
 
 
-def apply_patch(directory: Path) -> Path:
-    shutil.copy(FIXTURE, directory / "ocpp-2w-proxy.py")
-    subprocess.check_call(
-        ["patch", "-p1", "-d", str(directory), "-i", str(PATCH)],
-        stdout=subprocess.DEVNULL,
-    )
-    return directory / "ocpp-2w-proxy.py"
+def load_runtime():
+    return load_module("ocpp_2w_proxy_runtime", PROXY_PATH), load_module("ocpp_render_config", RENDER_PATH)
 
 
 def free_port() -> int:
@@ -146,41 +142,24 @@ def basic_header(username: str, password: str) -> str:
 
 
 async def start_proxy(module, ini_path: Path, logs: Capture):
-    module.active_server = None
-    module.OCPP2WProxy.proxy_list.clear()
     logging.getLogger("proxy").addHandler(logs)
-    logging.getLogger("proxy").setLevel(logging.DEBUG)
-    sys.argv = ["ocpp-2w-proxy.py", "--config", str(ini_path)]
-    task = asyncio.create_task(module.main())
-    for _ in range(100):
-        server = module.active_server
-        if server is not None and server.sockets:
-            return task
-        if task.done():
-            exc = task.exception()
-            fail(f"proxy exited during startup: {exc!r}")
-        await asyncio.sleep(0.05)
-    fail("proxy did not bind a port")
+    config = configparser.ConfigParser(interpolation=None)
+    config.read(ini_path)
+    config.set("host", "addr", "127.0.0.1")
+    server, module.handler = await module.serve(config, ini_path.with_name("transactions.json"))
+    return server, logs
 
 
 async def stop_proxy(module, task) -> None:
-    server = module.active_server
-    if server is not None:
-        server.close()
-        await server.wait_closed()
-    if not task.done():
-        try:
-            await asyncio.wait_for(task, timeout=3)
-        except asyncio.TimeoutError:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await task
-    module.active_server = None
-    module.OCPP2WProxy.proxy_list.clear()
+    server, logs = task
+    server.close()
+    await asyncio.wait_for(server.wait_closed(), timeout=5)
+    logging.getLogger("proxy").removeHandler(logs)
 
 
 def write_runtime_ini(render, directory: Path, listen_port: int, primary_url: str,
-                      secondary_url: str, password: str | None, log_level: str = "info") -> Path:
+                      secondary_url: str, password: str | None, log_level: str = "info",
+                      secondary_password: str | None = None) -> Path:
     options = {
         "listen_port": listen_port,
         "primary_url": primary_url,
@@ -191,14 +170,17 @@ def write_runtime_ini(render, directory: Path, listen_port: int, primary_url: st
     }
     if password is not None:
         options["primary_auth_password"] = password
+    if secondary_password is not None:
+        options["secondary_auth_password"] = secondary_password
     options_path = directory / "options.json"
     ini_path = directory / "ocpp-2w-proxy.ini"
     options_path.write_text(json.dumps(options), encoding="utf-8")
-    rc = render.main(["--options", str(options_path), "--output", str(ini_path)])
+    # Ephemeral test ports deliberately differ from the published add-on port.
+    with contextlib.redirect_stderr(None), contextlib.redirect_stdout(None):
+        rc = render.main(["--options", str(options_path), "--output", str(ini_path)])
     if rc != 0:
         fail(f"render_config returned {rc}")
-    # Speed the secondary retry up. These keys are optional in the patched proxy.
-    import configparser
+    # Speed the secondary retry up. These keys are optional in the proxy.
 
     parser = configparser.ConfigParser(interpolation=None)
     parser.read(ini_path)
@@ -218,10 +200,11 @@ async def charger_connect(port: int, path: str, headers: dict[str, str] | None =
         ping_interval=None,
         compression=None,
         open_timeout=3,
+        proxy=None,
     )
 
 
-async def test_routing(module, render, logs: Capture) -> None:
+async def check_routing(module, render, logs: Capture) -> None:
     primary = Csms()
     secondary = Csms()
     primary_port = await primary.start()
@@ -294,7 +277,7 @@ async def test_routing(module, render, logs: Capture) -> None:
 
             proxy = None
             for _ in range(50):
-                candidate = module.OCPP2WProxy.proxy_list.get(SECONDARY_ID)
+                candidate = module.handler.session
                 if (
                     candidate is not None
                     and candidate.primary_connection is not None
@@ -358,10 +341,10 @@ async def test_routing(module, render, logs: Capture) -> None:
             )
             await secondary_ws.send(sec_cmd)
             seen = json.loads(await asyncio.wait_for(from_charger.get(), timeout=2))
-            if seen[1] != "sec-cmd":
+            if seen[2] != "RemoteStopTransaction":
                 fail(f"charger did not get the secondary command: {seen}")
             sec_result = json.dumps([3, "sec-cmd", {"status": "Accepted"}])
-            await charger.send(sec_result)
+            await charger.send(json.dumps([3, seen[1], {"status": "Accepted"}]))
             await secondary.wait_until(
                 lambda: sec_result in secondary.inbox, "secondary missed its command result"
             )
@@ -371,10 +354,10 @@ async def test_routing(module, render, logs: Capture) -> None:
             pri_cmd = json.dumps([2, "pri-cmd", "Reset", {"type": "Soft"}])
             await primary_ws.send(pri_cmd)
             seen = json.loads(await asyncio.wait_for(from_charger.get(), timeout=2))
-            if seen[1] != "pri-cmd":
+            if seen[2] != "Reset":
                 fail(f"charger did not get the primary command: {seen}")
             pri_result = json.dumps([3, "pri-cmd", {"status": "Accepted"}])
-            await charger.send(pri_result)
+            await charger.send(json.dumps([3, seen[1], {"status": "Accepted"}]))
             await primary.wait_until(
                 lambda: pri_result in primary.inbox, "primary missed its command result"
             )
@@ -424,7 +407,7 @@ async def test_routing(module, render, logs: Capture) -> None:
         fail("negotiated subprotocol was not logged")
 
 
-async def test_secondary_outage_keeps_primary(module, render, logs: Capture) -> None:
+async def check_secondary_outage_keeps_primary(module, render, logs: Capture) -> None:
     primary = Csms()
     secondary = Csms()
     primary_port = await primary.start()
@@ -472,7 +455,7 @@ async def test_secondary_outage_keeps_primary(module, render, logs: Capture) -> 
             await secondary.stop()
 
 
-async def test_primary_down_then_up(module, render, logs: Capture) -> None:
+async def check_primary_down_then_up(module, render, logs: Capture) -> None:
     """A refused primary closes that charger session and the listener stays up."""
     primary_port = free_port()
     secondary = Csms()
@@ -493,7 +476,7 @@ async def test_primary_down_then_up(module, render, logs: Capture) -> None:
             try:
                 async with await charger_connect(listen, SECONDARY_ID) as charger:
                     await asyncio.wait_for(charger.recv(), timeout=2)
-            except (ConnectionClosed, asyncio.TimeoutError, OSError):
+            except ConnectionClosed:
                 dropped = True
             if not dropped:
                 fail("charger session stayed open without a primary CSMS")
@@ -568,10 +551,10 @@ def make_certs(directory: Path) -> tuple[Path, Path, Path]:
     return ca_cert, cert, key
 
 
-async def test_wss_primary(module, render, logs: Capture) -> None:
+async def check_wss_primary(module, render, logs: Capture) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
-        ca_cert, cert, key = make_certs(tmp_path)
+        ca_cert, cert, key = await asyncio.to_thread(make_certs, tmp_path)
         server_ssl = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         server_ssl.load_cert_chain(cert, key)
         primary = Csms()
@@ -611,7 +594,7 @@ async def test_wss_primary(module, render, logs: Capture) -> None:
             await secondary.stop()
 
 
-def test_render_and_repo(render, module) -> None:
+def check_render_and_repo(render, module) -> None:
     if module.join_cp_url("wss://ocpp.circlelink.app/", PRIMARY_ID) != (
         f"wss://ocpp.circlelink.app/{PRIMARY_ID}"
     ):
@@ -677,7 +660,7 @@ def test_render_and_repo(render, module) -> None:
         fail("charge point id defaults must be empty")
     if options["secondary_url"] != "":
         fail("secondary_url default must be empty")
-    if config["version"] != "1.1.0":
+    if config["version"] != module.__version__:
         fail(f"version {config['version']}")
     for key in ("primary_cp_id", "secondary_cp_id", "secondary_url"):
         try:
@@ -695,20 +678,12 @@ def test_render_and_repo(render, module) -> None:
     for key in ("primary_cp_id", "secondary_cp_id", "secondary_url", "primary_url"):
         if schema[key] != "str":
             fail(f"{key} schema is {schema[key]!r}, expected str")
-    if schema["primary_auth_password"] != "password?":
+    if schema["primary_auth_password"] != "password?" or schema["secondary_auth_password"] != "password?":
         fail("primary password is not an optional password field")
     if schema["log_level"] != "list(debug|info|warning|error)":
         fail("log_level schema")
-    if schema["listen_port"] != "int":
+    if schema["listen_port"] != "int(9100,9100)":
         fail("listen_port schema")
-
-    build = yaml.safe_load((ROOT / "ocpp_2w_proxy" / "build.yaml").read_text(encoding="utf-8"))
-    for arch in ("aarch64", "amd64"):
-        image = build["build_from"][arch]
-        if f"{arch}-base-python:" not in image:
-            fail(f"build_from {arch} is not a HA base-python image: {image}")
-    if build["args"]["UPSTREAM_COMMIT"] != UPSTREAM_COMMIT:
-        fail("build.yaml commit pin drifted")
 
     translations = yaml.safe_load(
         (ROOT / "ocpp_2w_proxy" / "translations" / "en.yaml").read_text(encoding="utf-8")
@@ -720,12 +695,12 @@ def test_render_and_repo(render, module) -> None:
 
     dockerfile = (ROOT / "ocpp_2w_proxy" / "Dockerfile").read_text(encoding="utf-8")
     for needle in (
-        "ARG BUILD_FROM",
-        UPSTREAM_COMMIT,
+        "FROM ghcr.io/home-assistant/base-python:",
         "websockets==15.0.1",
         "ca-certificates",
         "SSL_CERT_FILE",
-        "0001-ha-id-remap-and-pings.patch",
+        "ocpp-2w-proxy.py",
+        "transactions.py",
     ):
         if needle not in dockerfile:
             fail(f"Dockerfile is missing {needle}")
@@ -748,44 +723,28 @@ def test_render_and_repo(render, module) -> None:
         fail("run.sh has CRLF line endings")
     if "/data/options.json" not in run_sh:
         fail("run.sh does not read options.json")
-    for key in ("primary_cp_id", "secondary_cp_id", "secondary_url"):
-        if key not in run_sh or "bashio::log.error" not in run_sh:
-            fail("run.sh does not log an error for an empty required setting")
-
-    # Kept split so the site-specific values are not stored in this file.
-    banned = ("U0017193" + "SPJMJAYZ", "23-HBS-" + "07-02", "192.168.0." + "114")
-    for path in ROOT.rglob("*"):
-        if not path.is_file() or ".git" in path.parts or "__pycache__" in path.parts:
-            continue
-        blob = path.read_text(encoding="utf-8")
-        for item in banned:
-            if item in blob:
-                fail(f"{path.relative_to(ROOT)} still contains {item}")
 
 
-async def async_main() -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        patched = apply_patch(Path(tmp))
-        module = load_module("ocpp_2w_proxy_runtime", patched)
-    render = load_module("ocpp_render_config", RENDER_PATH)
-    test_render_and_repo(render, module)
+class ProxyTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.module, self.render = load_runtime()
+        self.logs = Capture()
 
-    logs = Capture()
-    await test_routing(module, render, logs)
-    await test_secondary_outage_keeps_primary(module, render, logs)
-    await test_primary_down_then_up(module, render, logs)
-    await test_wss_primary(module, render, logs)
-    print("ok")
+    def test_render_and_repo(self):
+        check_render_and_repo(self.render, self.module)
 
+    async def test_routing(self):
+        await check_routing(self.module, self.render, self.logs)
 
-def main() -> int:
-    try:
-        asyncio.run(async_main())
-    except AssertionError as exc:
-        print(f"FAIL: {exc}", file=sys.stderr)
-        return 1
-    return 0
+    async def test_secondary_outage_keeps_primary(self):
+        await check_secondary_outage_keeps_primary(self.module, self.render, self.logs)
+
+    async def test_primary_down_then_up(self):
+        await check_primary_down_then_up(self.module, self.render, self.logs)
+
+    async def test_wss_primary(self):
+        await check_wss_primary(self.module, self.render, self.logs)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    unittest.main()

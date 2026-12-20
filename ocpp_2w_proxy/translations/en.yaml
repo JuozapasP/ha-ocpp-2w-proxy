@@ -3,38 +3,36 @@ configuration:
   listen_port:
     name: Listen port
     description: >-
-      Port the proxy binds inside the add-on. Leave this at 9100 so it matches
-      the published container port. To use another port on the LAN, change the
-      host port on the Network page and keep this value at 9100.
+      The container uses port 9100. To use another port on the LAN, change
+      the host port on the Network page.
   primary_url:
     name: Primary CSMS URL
     description: >-
       Base WebSocket URL of the primary backend. Do not include the charge
-      point id. Circle Link is wss://ocpp.circlelink.app/
+      point ID. Circle Link is wss://ocpp.circlelink.app/
   primary_cp_id:
-    name: Primary charge point id
+    name: Primary charge point ID
     description: >-
-      Required. The id Circle Link assigned to this charger
-      (<YOUR_CIRCLELINK_ID>). It is appended to the primary URL. The add-on
-      will not start while this is empty.
+      Enter the charge point ID assigned by Circle Link.
   primary_auth_password:
     name: Primary password
     description: >-
       Optional HTTP Basic password for the primary CSMS. Leave empty for
-      Circle Link. The username is the primary charge point id.
+      Circle Link. The username is the primary charge point ID.
   secondary_url:
     name: Secondary CSMS URL
     description: >-
-      Required. Base WebSocket URL of the Home Assistant OCPP integration,
-      with no charge point id. Example: ws://<HA_IP>:9000/ or
-      ws://homeassistant.local:9000/. Leave this empty until you fill it in.
-      The add-on will not start while it is empty.
+      Enter the base URL of the Home Assistant OCPP integration, such as
+      ws://homeassistant:9000/ or ws://<HA_IP>:9000/. Omit the charge point ID.
   secondary_cp_id:
-    name: Secondary charge point id
+    name: Secondary charge point ID
     description: >-
-      Required. Charge point id the Home Assistant OCPP integration expects
-      (<CHARGER_ID>). It is appended to the secondary URL. The add-on will
-      not start while this is empty.
+      Enter the charge point ID configured in the Home Assistant OCPP integration.
+  secondary_auth_password:
+    name: Home Assistant OCPP password
+    description: >-
+      If you set an authorization key for this charger in the Home Assistant
+      OCPP integration, enter it here. Use wss:// to encrypt the connection.
   log_level:
     name: Log level
     description: How much detail to write to the add-on log.

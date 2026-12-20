@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.2.0
+
+- Match Home Assistant and Circle Link transaction IDs for meter readings, stops and transaction-specific charging profiles. Restore active pairs after a restart.
+- Route command replies and errors to the correct backend even when both choose the same message ID.
+- Keep Circle Link responsive while HA is starting, slow or disconnected. Restore missing boot and current connector status on HA reconnect.
+- Support an optional HA OCPP authorization key. Keep OCPP payloads out of normal logs.
+- Accept chargers that omit the WebSocket subprotocol. Use TCP keepalive without sending WebSocket pings to the Elinta.
+- Bundle the tested proxy source in the app and use a multi-architecture Home Assistant base image. Existing 1.1.0 settings remain compatible.
+
 ## 1.1.0
 
 - `primary_cp_id`, `secondary_cp_id`, and `secondary_url` default to empty. Startup fails with a log error until each one is set. The repository no longer ships a charge point id or a LAN address.
