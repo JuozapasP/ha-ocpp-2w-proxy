@@ -78,7 +78,16 @@ class Transactions:
     def charger_call(self, frame: list) -> Transaction | None:
         _, call_id, action, body = frame
         connector = body.get("connectorId")
-        if action == "StartTransaction":
+        if action == "StatusNotification" and body.get("status") == "Available":
+            # A stop can occur while the proxy is offline. A fresh idle
+            # connector must not be locked out by a restored transaction.
+            if type(connector) is int and (tx := self.connectors.get(connector)):
+                if not tx.stopped:
+                    tx.stopped = True
+                    tx.start_id = None
+                    tx.ha_answered.set()
+                    self._save()
+        elif action == "StartTransaction":
             if type(connector) is int and 1 <= connector <= 255:
                 old = self.connectors.get(connector)
                 self.connectors[connector] = Transaction(call_id)

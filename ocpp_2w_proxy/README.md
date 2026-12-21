@@ -4,7 +4,7 @@ Use one Elinta HomeBox Slim or another OCPP 1.6J charger with Circle Link and th
 
 - **Circle Link** answers charger requests, including authorization and transaction start. A Circle Link outage closes the charger session.
 - **Home Assistant** receives a copy of charger calls while connected. The proxy translates transaction IDs for metering, remote stop and charging profiles. If HA disconnects, Circle Link stays online while the proxy retries.
-- **Both** can send commands. Only the requesting backend receives the answer. Avoid competing charging schedules.
+- **Both** can send commands. Only the requesting backend receives the answer. The proxy sends one command at a time and gives Circle Link priority. Optional `ha_remote_start_id_tag` rewrites HA remote-start tags so Circle Link can authorize them.
 
 ## Before starting
 

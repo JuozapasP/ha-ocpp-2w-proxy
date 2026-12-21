@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.0
+
+- Set `ha_remote_start_id_tag` to use an authorized Circle Link tag for HA remote starts. The default is empty. A dedicated tag avoids ambiguity with physical swipes.
+- Send one command at a time to the charger. Give Circle Link priority, bound the queue to 10 waiting commands, discard stale requests and recover after 15 seconds without a reply.
+- Reject repeated HA starts and apply a 30-second cooldown. Disable automations that send a start on every `ocpp_authorization` event before testing.
+- Keep authorization and replies flowing while a command is outstanding. Keep its slot occupied across HA reconnections until the charger replies or the command times out.
+
 ## 1.2.0
 
 - Match Home Assistant and Circle Link transaction IDs for meter readings, stops and transaction-specific charging profiles. Restore active pairs after a restart.

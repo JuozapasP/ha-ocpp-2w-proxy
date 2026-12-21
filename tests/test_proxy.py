@@ -159,7 +159,10 @@ async def stop_proxy(module, task) -> None:
 
 def write_runtime_ini(render, directory: Path, listen_port: int, primary_url: str,
                       secondary_url: str, password: str | None, log_level: str = "info",
-                      secondary_password: str | None = None) -> Path:
+                      secondary_password: str | None = None,
+                      ha_remote_start_id_tag: str | None = None,
+                      command_timeout: float | None = None,
+                      command_queue_size: int | None = None) -> Path:
     options = {
         "listen_port": listen_port,
         "primary_url": primary_url,
@@ -172,6 +175,8 @@ def write_runtime_ini(render, directory: Path, listen_port: int, primary_url: st
         options["primary_auth_password"] = password
     if secondary_password is not None:
         options["secondary_auth_password"] = secondary_password
+    if ha_remote_start_id_tag is not None:
+        options["ha_remote_start_id_tag"] = ha_remote_start_id_tag
     options_path = directory / "options.json"
     ini_path = directory / "ocpp-2w-proxy.ini"
     options_path.write_text(json.dumps(options), encoding="utf-8")
@@ -187,6 +192,10 @@ def write_runtime_ini(render, directory: Path, listen_port: int, primary_url: st
     parser.set("ext-server", "secondary_retry_interval", "0.2")
     parser.set("ext-server", "secondary_open_timeout", "1")
     parser.set("ext-server", "primary_open_timeout", "2")
+    if command_timeout is not None:
+        parser.set("ext-server", "command_timeout", str(command_timeout))
+    if command_queue_size is not None:
+        parser.set("ext-server", "command_queue_size", str(command_queue_size))
     with ini_path.open("w", encoding="utf-8") as handle:
         parser.write(handle)
     return ini_path
@@ -660,6 +669,8 @@ def check_render_and_repo(render, module) -> None:
         fail("charge point id defaults must be empty")
     if options["secondary_url"] != "":
         fail("secondary_url default must be empty")
+    if options.get("ha_remote_start_id_tag") != "":
+        fail("ha_remote_start_id_tag default must be empty")
     if config["version"] != module.__version__:
         fail(f"version {config['version']}")
     for key in ("primary_cp_id", "secondary_cp_id", "secondary_url"):
@@ -680,6 +691,16 @@ def check_render_and_repo(render, module) -> None:
             fail(f"{key} schema is {schema[key]!r}, expected str")
     if schema["primary_auth_password"] != "password?" or schema["secondary_auth_password"] != "password?":
         fail("primary password is not an optional password field")
+    if schema["ha_remote_start_id_tag"] != "password?":
+        fail("HA remote start tag must be an optional masked field")
+    text_with_tag, _ = render.render({**defaults, "ha_remote_start_id_tag": "TESTTAG01"})
+    if "ha_remote_start_id_tag = TESTTAG01" not in text_with_tag:
+        fail("ha_remote_start_id_tag was not written to the ini")
+    try:
+        render.render({**defaults, "ha_remote_start_id_tag": "x" * 21})
+        fail("overlong ha_remote_start_id_tag was accepted")
+    except SystemExit:
+        pass
     if schema["log_level"] != "list(debug|info|warning|error)":
         fail("log_level schema")
     if schema["listen_port"] != "int(9100,9100)":
@@ -701,6 +722,7 @@ def check_render_and_repo(render, module) -> None:
         "SSL_CERT_FILE",
         "ocpp-2w-proxy.py",
         "transactions.py",
+        "id_tags.py",
     ):
         if needle not in dockerfile:
             fail(f"Dockerfile is missing {needle}")

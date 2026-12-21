@@ -57,6 +57,16 @@ class ConfigTests(unittest.TestCase):
         ini, _ = renderer.render({**OPTIONS, "primary_auth_password": None, "secondary_auth_password": ""})
         self.assertNotIn("auth_password", ini)
 
+    def test_ha_remote_start_id_tag_defaults_empty_and_validates(self):
+        ini, _ = renderer.render(OPTIONS)
+        self.assertIn("ha_remote_start_id_tag = \n", ini.replace("\r\n", "\n"))
+        tagged, _ = renderer.render({**OPTIONS, "ha_remote_start_id_tag": "  TAG01  "})
+        self.assertIn("ha_remote_start_id_tag = TAG01\n", tagged.replace("\r\n", "\n"))
+        for value in ("tag with space", "x" * 21, "tag\nline"):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(SystemExit, "ha_remote_start_id_tag"):
+                    renderer.render({**OPTIONS, "ha_remote_start_id_tag": value})
+
     def test_invalid_options_fail_without_exposing_credentials(self):
         for key, value in (
             ("primary_url", "https://user:secret@example.com"),
