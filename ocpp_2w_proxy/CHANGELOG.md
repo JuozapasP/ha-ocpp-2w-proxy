@@ -2,8 +2,10 @@
 
 ## 1.3.0
 
-- Optional `ha_remote_start_id_tag`: when set, rewrite Home Assistant's random `RemoteStartTransaction` idTag to a Circle Link–known tag, and map that tag back to HA's original idTag on mirrored `Authorize` / `StartTransaction` / `StopTransaction` calls. Primary remote starts and physical RFID swipes are left unchanged. Empty (default) disables the feature.
-- Serialize CSMS→charger `CALL` frames to at most one in flight per charger. Primary commands are preferred over Home Assistant when dequeuing. A bounded queue (10) returns `CallError` when full; a 15s per-command timeout returns `CallError` and advances the queue. Charger→CSMS calls and all responses stay unserialized so authorization can proceed during an in-flight command.
+- Set `ha_remote_start_id_tag` to use an authorized Circle Link tag for HA remote starts. The default is empty. A dedicated tag avoids ambiguity with physical swipes.
+- Send one command at a time to the charger. Give Circle Link priority, bound the queue to 10 waiting commands, discard stale requests and recover after 15 seconds without a reply.
+- Reject repeated HA starts and apply a 30-second cooldown. Disable automations that send a start on every `ocpp_authorization` event before testing.
+- Keep authorization and replies flowing while a command is outstanding. Keep its slot occupied across HA reconnections until the charger replies or the command times out.
 
 ## 1.2.0
 

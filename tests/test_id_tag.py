@@ -7,6 +7,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from test_proxy import (
     SECONDARY_ID,
@@ -19,6 +20,7 @@ from test_proxy import (
     stop_proxy,
     write_runtime_ini,
 )
+from id_tags import IdTagMapper
 
 # Synthetic tags only — never real Circle Link / RFID values.
 HA_TAG = "haRandomTag00001"
@@ -185,6 +187,130 @@ class IdTagTests(unittest.IsolatedAsyncioTestCase):
             await pop_csms(self.ha),
             [2, "auth", "Authorize", {"idTag": KNOWN_TAG}],
         )
+
+    async def test_queued_remote_start_cannot_claim_a_physical_swipe(self):
+        await self._start(KNOWN_TAG)
+        await self.primary.connections[0].send(json.dumps([2, "hold", "GetConfiguration", {}]))
+        hold = await recv_json(self.charger)
+        await self.ha.connections[0].send(json.dumps(
+            [2, "rs", "RemoteStartTransaction", {"connectorId": 1, "idTag": HA_TAG}]
+        ))
+        # A second CALL from HA gets rejected while the first is queued.
+        await self.ha.connections[0].send(json.dumps(
+            [2, "repeat", "RemoteStartTransaction", {"connectorId": 1, "idTag": HA_TAG}]
+        ))
+        self.assertEqual(await pop_csms(self.ha), [3, "repeat", {"status": "Rejected"}])
+        swipe = [2, "physical", "Authorize", {"idTag": KNOWN_TAG}]
+        await self.charger.send(json.dumps(swipe))
+        self.assertEqual(await pop_csms(self.ha), swipe)
+        self.assertEqual(await pop_csms(self.primary), swipe)
+        await self.charger.send(json.dumps([3, hold[1], {}]))
+        self.assertEqual((await recv_json(self.charger))[3]["idTag"], KNOWN_TAG)
+
+    async def test_circle_link_denial_ends_reverse_mapping(self):
+        await self._start(KNOWN_TAG)
+        await self.ha.connections[0].send(json.dumps(
+            [2, "rs", "RemoteStartTransaction", {"connectorId": 1, "idTag": HA_TAG}]
+        ))
+        remote = await recv_json(self.charger)
+        # Some chargers send Authorize before answering RemoteStartTransaction.
+        auth = [2, "auth", "Authorize", {"idTag": KNOWN_TAG}]
+        await self.charger.send(json.dumps(auth))
+        self.assertEqual(await pop_csms(self.primary), auth)
+        self.assertEqual((await pop_csms(self.ha))[3]["idTag"], HA_TAG)
+        denied = [3, "auth", {"idTagInfo": {"status": "Invalid"}}]
+        await self.primary.connections[0].send(json.dumps(denied))
+        self.assertEqual(await recv_json(self.charger), denied)
+        await self.charger.send(json.dumps([3, remote[1], {"status": "Accepted"}]))
+        self.assertEqual(await pop_csms(self.ha), [3, "rs", {"status": "Accepted"}])
+        swipe = [2, "physical", "Authorize", {"idTag": KNOWN_TAG}]
+        await self.charger.send(json.dumps(swipe))
+        self.assertEqual(await pop_csms(self.ha), swipe)
+
+    async def test_reconnected_ha_does_not_inherit_pending_tag(self):
+        await self._start(KNOWN_TAG)
+        await self.ha.connections[0].send(json.dumps(
+            [2, "rs", "RemoteStartTransaction", {"connectorId": 1, "idTag": HA_TAG}]
+        ))
+        remote = await recv_json(self.charger)
+        await self.charger.send(json.dumps([3, remote[1], {"status": "Accepted"}]))
+        self.assertEqual(await pop_csms(self.ha), [3, "rs", {"status": "Accepted"}])
+        await self.ha.connections[0].close()
+        await self.ha.wait_until(lambda: len(self.ha.connections) == 2, "HA reconnect")
+        swipe = [2, "physical", "Authorize", {"idTag": KNOWN_TAG}]
+        await self.charger.send(json.dumps(swipe))
+        self.assertEqual(await pop_csms(self.ha), swipe)
+
+
+class IdTagScopeTests(unittest.TestCase):
+    def setUp(self):
+        self.mapper = IdTagMapper(KNOWN_TAG)
+        remote = [2, "remote", "RemoteStartTransaction", {"idTag": HA_TAG, "connectorId": 1}]
+        self.mapper.on_remote_start(remote, primary=False)
+        self.swipe = [2, "swipe", "Authorize", {"idTag": KNOWN_TAG}]
+        self.start = [2, "start", "StartTransaction", {"idTag": KNOWN_TAG, "connectorId": 1}]
+        self.stop = [2, "stop", "StopTransaction", {"idTag": KNOWN_TAG, "transactionId": PRIMARY_TX}]
+
+    def test_only_matching_transaction_stop_maps_back_even_hours_later(self):
+        other = [2, "other", "StartTransaction", {"idTag": KNOWN_TAG, "connectorId": 2}]
+        self.assertIs(self.mapper.for_ha(other), other)
+        self.assertEqual(self.mapper.for_ha(self.start)[3]["idTag"], HA_TAG)
+        self.assertEqual(self.start[3]["idTag"], KNOWN_TAG)
+        self.mapper.primary_reply([3, "start", {
+            "idTagInfo": {"status": "Accepted"}, "transactionId": PRIMARY_TX,
+        }])
+        self.assertIs(self.mapper.for_ha(self.swipe), self.swipe)
+        unrelated = [2, "stop2", "StopTransaction", {"idTag": KNOWN_TAG, "transactionId": 99}]
+        self.assertIs(self.mapper.for_ha(unrelated), unrelated)
+        with patch("id_tags.time.monotonic", return_value=float("inf")):
+            self.assertEqual(self.mapper.for_ha(self.stop)[3]["idTag"], HA_TAG)
+        self.assertIs(self.mapper.for_ha(self.stop), self.stop)
+
+    def test_stop_with_different_rfid_is_preserved_and_closes_mapping(self):
+        self.mapper.for_ha(self.start)
+        self.mapper.primary_reply([3, "start", {
+            "idTagInfo": {"status": "Accepted"}, "transactionId": PRIMARY_TX,
+        }])
+        physical_stop = [*self.stop[:3], dict(self.stop[3], idTag=PHYSICAL_TAG)]
+        self.assertIs(self.mapper.for_ha(physical_stop), physical_stop)
+        self.assertIs(self.mapper.for_ha(self.stop), self.stop)
+
+    def test_second_swipe_before_start_is_not_claimed(self):
+        self.assertEqual(self.mapper.for_ha(self.swipe)[3]["idTag"], HA_TAG)
+        other = [2, "another", "Authorize", {"idTag": KNOWN_TAG}]
+        self.assertIs(self.mapper.for_ha(other), other)
+        self.mapper.primary_reply([3, "swipe", {"idTagInfo": {"status": "Accepted"}}])
+        self.assertIs(self.mapper.for_ha(other), other)
+        self.assertEqual(self.mapper.for_ha(self.start)[3]["idTag"], HA_TAG)
+
+    def test_rejected_start_never_arms_stop_translation(self):
+        self.mapper.for_ha(self.start)
+        self.mapper.primary_reply([3, "start", {
+            "idTagInfo": {"status": "Invalid"}, "transactionId": PRIMARY_TX,
+        }])
+        self.assertIs(self.mapper.for_ha(self.swipe), self.swipe)
+        self.assertIs(self.mapper.for_ha(self.stop), self.stop)
+
+    def test_error_on_authorization_drops_mapping(self):
+        self.mapper.for_ha(self.swipe)
+        self.mapper.primary_reply([4, "swipe", "InternalError", "Authorization failed", {}])
+        self.assertIs(self.mapper.for_ha(self.start), self.start)
+
+    def test_primary_remote_start_does_not_inherit_pending_mapping(self):
+        remote = [2, "circle", "RemoteStartTransaction", {"idTag": KNOWN_TAG}]
+        self.mapper.on_remote_start(remote, primary=True)
+        self.assertEqual(remote[3]["idTag"], KNOWN_TAG)
+        self.assertIs(self.mapper.for_ha(self.swipe), self.swipe)
+
+    def test_timeout_must_match_wire_id(self):
+        self.mapper.on_remote_start_result("old", None)
+        self.assertEqual(self.mapper.for_ha(self.swipe)[3]["idTag"], HA_TAG)
+        self.mapper.on_remote_start_result("remote", None)
+        self.assertIs(self.mapper.for_ha(self.start), self.start)
+
+    def test_unused_pending_mapping_expires(self):
+        with patch("id_tags.time.monotonic", return_value=float("inf")):
+            self.assertIs(self.mapper.for_ha(self.swipe), self.swipe)
 
 
 if __name__ == "__main__":

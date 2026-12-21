@@ -9,7 +9,7 @@ RUN test -s "$SSL_CERT_FILE" \
     && PIP_EXTRA_INDEX_URL="" python3 -m pip install --no-cache-dir "websockets==15.0.1"
 
 WORKDIR /opt/ocpp-2w-proxy
-COPY ocpp-2w-proxy.py transactions.py render_config.py UPSTREAM_LICENSE ./
+COPY ocpp-2w-proxy.py id_tags.py transactions.py render_config.py UPSTREAM_LICENSE ./
 COPY run.sh /run.sh
 RUN chmod 0755 /run.sh
 

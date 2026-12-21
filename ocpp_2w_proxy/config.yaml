@@ -30,5 +30,5 @@ schema:
   secondary_url: str
   secondary_cp_id: str
   secondary_auth_password: "password?"
-  ha_remote_start_id_tag: str
+  ha_remote_start_id_tag: "password?"
   log_level: "list(debug|info|warning|error)"

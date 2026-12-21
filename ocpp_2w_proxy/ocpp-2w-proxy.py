@@ -16,6 +16,7 @@ import signal
 import socket as tcp
 import time
 from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote, unquote
 from uuid import uuid4
@@ -23,6 +24,7 @@ from uuid import uuid4
 import websockets
 from websockets.exceptions import ConnectionClosed, NegotiationError
 
+from id_tags import IdTagMapper
 from transactions import Transactions
 
 __version__ = "1.3.0"
@@ -31,9 +33,7 @@ PROTOCOL = "ocpp1.6"
 # Only CSMS→charger CALLs are serialized. Charger→CSMS traffic stays free.
 COMMAND_QUEUE_SIZE = 10
 COMMAND_TIMEOUT = 15
-# Drop an unused HA remote-start idTag mapping if no session consumes it.
-ID_TAG_MAP_TTL = 300
-ID_TAG_ACTIONS = frozenset({"Authorize", "StartTransaction", "StopTransaction"})
+HA_START_COOLDOWN = 30
 
 
 def extract_charger_id(path: str) -> str:
@@ -105,192 +105,140 @@ async def run_until_first(*coroutines):
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-class IdTagMapper:
-    """Translate HA's random RemoteStart idTag to a Circle Link–known tag.
-
-    Disabled when ``configured`` is empty. Only secondary-initiated
-    RemoteStartTransaction CALLs are rewritten; primary commands and physical
-    RFID swipes are left untouched unless an active HA mapping matches.
-    """
-
-    def __init__(self, configured: str):
-        self.configured = configured
-        self.ha_tag: str | None = None
-        self.expires: float | None = None
+@dataclass
+class Command:
+    socket: object
+    frame: list
+    primary: bool
+    queued_at: float
 
     @property
-    def active(self) -> bool:
-        if not self.configured or not self.ha_tag:
-            return False
-        if self.expires is not None and time.monotonic() >= self.expires:
-            self.clear()
-            return False
-        return True
-
-    def clear(self) -> None:
-        self.ha_tag = None
-        self.expires = None
-
-    def on_remote_start(self, frame: list, *, primary: bool) -> None:
-        if primary or not self.configured or frame[2] != "RemoteStartTransaction":
-            return
-        original = frame[3].get("idTag")
-        if not isinstance(original, str) or not original:
-            return
-        self.ha_tag = original
-        self.expires = time.monotonic() + ID_TAG_MAP_TTL
-        frame[3] = dict(frame[3], idTag=self.configured)
-
-    def for_ha(self, frame: list) -> list:
-        """Map the configured tag back to HA's original idTag on mirrored CALLs."""
-        if not self.active or frame[0] != 2 or frame[2] not in ID_TAG_ACTIONS:
-            return frame
-        body = frame[3]
-        if not isinstance(body, dict) or body.get("idTag") != self.configured:
-            return frame
-        return [*frame[:3], dict(body, idTag=self.ha_tag)]
-
-    def on_charger_call(self, frame: list) -> None:
-        if frame[2] == "StopTransaction" and self.active:
-            self.clear()
-
-    def on_remote_start_result(self, status) -> None:
-        if status != "Accepted":
-            self.clear()
+    def is_start(self):
+        return self.frame[2] == "RemoteStartTransaction"
 
 
 class CommandQueue:
-    """Serialize CSMS→charger CALLs: one in flight, primary preferred, bounded wait."""
+    """One writer for commands to the charger, independent of both readers."""
 
     def __init__(self, session, *, maxsize=COMMAND_QUEUE_SIZE, timeout=COMMAND_TIMEOUT):
         self.session = session
         self.maxsize = maxsize
         self.timeout = timeout
-        self.primary: deque = deque()
-        self.secondary: deque = deque()
-        self.in_flight: dict | None = None
-        self._timeout_task: asyncio.Task | None = None
-        self._lock = asyncio.Lock()
+        self.primary: deque[Command] = deque()
+        self.secondary: deque[Command] = deque()
+        self.ready = asyncio.Event()
+        self.in_flight: Command | None = None
+        self.wire_id = None
+        self.answer = None
+        self.next_ha_start = 0.0
 
-    def _queued(self) -> int:
-        return len(self.primary) + len(self.secondary)
-
-    async def submit(self, socket, frame: list, *, primary: bool) -> None:
-        async with self._lock:
-            if self._queued() >= self.maxsize:
-                await socket.send(json.dumps(
-                    [4, frame[1], "InternalError", "Command queue full", {}]
-                ))
-                return
-            now = time.monotonic()
-            # Drop stale pending entries that never got a charger reply.
-            self.session.pending = {
-                key: entry for key, entry in self.session.pending.items()
-                if now - entry[2] < 120
-            }
-            wire_id = str(uuid4())
-            original_id = frame[1]
-            action = frame[2]
-            outbound = [frame[0], wire_id, action, frame[3]]
-            entry = {
-                "socket": socket,
-                "original_id": original_id,
-                "wire_id": wire_id,
-                "frame": outbound,
-                "action": action,
-                "primary": primary,
-            }
-            (self.primary if primary else self.secondary).append(entry)
-            await self._pump_locked()
-
-    async def complete(self, wire_id: str, result_status=None) -> None:
-        async with self._lock:
-            if not self.in_flight or self.in_flight["wire_id"] != wire_id:
-                return
-            entry = self.in_flight
-            self._cancel_timeout()
-            self.in_flight = None
-            if entry["action"] == "RemoteStartTransaction" and not entry["primary"]:
-                self.session.id_tags.on_remote_start_result(result_status)
-            await self._pump_locked()
-
-    async def discard(self, *, secondary_only: bool = False) -> None:
-        """Drop queued/in-flight commands when a link drops."""
-        async with self._lock:
-            if secondary_only:
-                self.secondary.clear()
-                if self.in_flight and not self.in_flight["primary"]:
-                    self._cancel_timeout()
-                    self.session.pending.pop(self.in_flight["wire_id"], None)
-                    self.in_flight = None
-                    await self._pump_locked()
-                return
-            self.primary.clear()
-            self.secondary.clear()
-            self._cancel_timeout()
-            if self.in_flight:
-                self.session.pending.pop(self.in_flight["wire_id"], None)
-            self.in_flight = None
-
-    def _cancel_timeout(self) -> None:
-        if self._timeout_task is not None:
-            self._timeout_task.cancel()
-            self._timeout_task = None
-
-    async def _pump_locked(self) -> None:
-        if self.in_flight:
-            return
-        if self.primary:
-            entry = self.primary.popleft()
-        elif self.secondary:
-            entry = self.secondary.popleft()
-        else:
-            return
-        now = time.monotonic()
-        if len(self.session.pending) >= 128:
-            try:
-                await entry["socket"].send(json.dumps(
-                    [4, entry["original_id"], "InternalError", "Proxy busy", {}]
-                ))
-            except Exception:
-                logger.debug("Could not reject command; backend already gone")
-            await self._pump_locked()
-            return
-        self.in_flight = entry
-        self.session.pending[entry["wire_id"]] = (
-            entry["socket"], entry["original_id"], now, entry["action"],
+    def _block_ha_start(self, now):
+        # A quick Accepted from the charger only acknowledges the command.
+        # Authorize and StartTransaction may arrive later and trigger HA again.
+        return (
+            now < self.next_ha_start
+            or (self.in_flight is not None and self.in_flight.is_start)
+            or any(cmd.is_start for cmd in self.secondary)
+            or any(cmd.is_start for cmd in self.primary)
+            or any(status[3].get("status") in ("Charging", "SuspendedEV", "SuspendedEVSE")
+                   for status in self.session.statuses.values())
+            or any(not tx.stopped and (tx.primary is not None or tx.start_id is not None)
+                   for tx in self.session.transactions.connectors.values())
         )
-        try:
-            await self.session.ws.send(json.dumps(entry["frame"]))
-        except Exception:
-            logger.warning("Failed to send CSMS command to charger")
-            self.session.pending.pop(entry["wire_id"], None)
-            self.in_flight = None
-            await self._pump_locked()
-            return
-        self._timeout_task = asyncio.create_task(self._on_timeout(entry["wire_id"]))
 
-    async def _on_timeout(self, wire_id: str) -> None:
-        try:
-            await asyncio.sleep(self.timeout)
-        except asyncio.CancelledError:
+    async def submit(self, socket, frame, *, primary):
+        now = time.monotonic()
+        cmd = Command(socket, frame, primary, now)
+        if not primary and cmd.is_start and self._block_ha_start(now):
+            self.session.reply_to_ha(socket, [3, frame[1], {"status": "Rejected"}])
             return
-        async with self._lock:
-            if not self.in_flight or self.in_flight["wire_id"] != wire_id:
+        # The worker may not have been scheduled yet. Account for its free slot.
+        capacity = self.maxsize + int(self.in_flight is None)
+        if len(self.primary) + len(self.secondary) >= capacity:
+            if not primary or not self.secondary:
+                await self._error(cmd, "Command queue full")
                 return
-            entry = self.in_flight
-            self.session.pending.pop(wire_id, None)
-            self.in_flight = None
-            self._timeout_task = None
+            # Reserve the next opportunity for Circle Link even during an HA flood.
+            await self._error(self.secondary.pop(), "Command queue full")
+        (self.primary if primary else self.secondary).append(cmd)
+        self.ready.set()
+
+    def complete(self, frame):
+        # Claim the response synchronously, before any potentially blocking I/O.
+        if self.answer is None or self.answer.done() or frame[1] != self.wire_id:
+            logger.warning("Ignoring unmatched charger reply")
+            return
+        if self.in_flight.is_start:
+            status = frame[2].get("status") if frame[0] == 3 else None
+            self.session.id_tags.on_remote_start_result(self.wire_id, status)
+            if self.in_flight.primary and status == "Accepted":
+                self.next_ha_start = time.monotonic() + HA_START_COOLDOWN
+        self.answer.set_result(frame)
+
+    def ha_disconnected(self):
+        self.secondary.clear()
+        # A command already on the wire still occupies the charger. Keep its
+        # slot until reply/timeout and never send that reply to a new HA socket.
+        self.session.id_tags.clear()
+
+    async def _reply(self, cmd, frame):
+        if cmd.primary:
+            await cmd.socket.send(json.dumps(frame))
+        else:
+            self.session.reply_to_ha(cmd.socket, frame)
+
+    async def _error(self, cmd, reason):
+        await self._reply(cmd, [4, cmd.frame[1], "InternalError", reason, {}])
+
+    async def run(self):
+        while True:
+            await self.ready.wait()
+            if not self.primary and not self.secondary:
+                self.ready.clear()
+                continue
+            cmd = (self.primary or self.secondary).popleft()
+            if self.session.primary_connection.state != websockets.State.OPEN:
+                return
+            if not cmd.primary and (cmd.socket is not self.session.secondary_connection
+                                    or cmd.socket.state != websockets.State.OPEN):
+                continue
+            now = time.monotonic()
+            # A start that waited too long must never activate the car later.
+            limit = self.timeout if cmd.is_start else 2 * self.timeout
+            if now - cmd.queued_at >= limit:
+                await self._error(cmd, "Command expired in queue")
+                continue
+            if not cmd.primary:
+                if ((cmd.is_start and self._block_ha_start(now))
+                        or not self.session.transactions.translate_command(cmd.frame)):
+                    self.session.reply_to_ha(cmd.socket, [3, cmd.frame[1], {"status": "Rejected"}])
+                    continue
+
+            self.in_flight = cmd
+            self.wire_id = str(uuid4())
+            self.answer = asyncio.get_running_loop().create_future()
+            outbound = [2, self.wire_id, *cmd.frame[2:]]
+            if cmd.is_start:
+                if not cmd.primary:
+                    self.next_ha_start = now + HA_START_COOLDOWN
+                self.session.id_tags.on_remote_start(outbound, primary=cmd.primary)
             try:
-                await entry["socket"].send(json.dumps(
-                    [4, entry["original_id"], "InternalError", "Command timeout", {}]
-                ))
-            except Exception:
-                logger.debug("Could not report command timeout; backend already gone")
-            if entry["action"] == "RemoteStartTransaction" and not entry["primary"]:
-                self.session.id_tags.clear()
-            await self._pump_locked()
+                # A failed send ends the session. Never send another command
+                # on a socket where delivery of the previous one is uncertain.
+                async with asyncio.timeout(self.timeout):
+                    await self.session.ws.send(json.dumps(outbound))
+                try:
+                    async with asyncio.timeout(self.timeout):
+                        reply = await self.answer
+                except TimeoutError:
+                    if cmd.is_start:
+                        self.session.id_tags.on_remote_start_result(self.wire_id, None)
+                    await self._error(cmd, "Command timeout")
+                else:
+                    reply[1] = cmd.frame[1]
+                    await self._reply(cmd, reply)
+            finally:
+                self.answer = self.in_flight = self.wire_id = None
 
 
 class Session:
@@ -299,7 +247,7 @@ class Session:
         self.settings = settings
         self.transactions = transactions
         self.primary_connection = self.secondary_connection = None
-        self.pending = {}
+        self.ha_replies = None
         # The first few frames often arrive before the HA handshake finishes.
         self.outbox = asyncio.Queue(maxsize=64)
         self.boot = None
@@ -342,10 +290,10 @@ class Session:
                 self.primary_connection = primary
                 logger.info("Connected to primary")
                 await run_until_first(
-                    self.from_charger(), self.from_backend(primary, True), self.secondary_loop()
+                    self.from_charger(), self.from_backend(primary, True),
+                    self.secondary_loop(), self.commands.run()
                 )
         finally:
-            await self.commands.discard()
             self.id_tags.clear()
 
     def mirror(self, frame, tx=None):
@@ -366,7 +314,6 @@ class Session:
                 # proceed while a CSMS command is still in flight.
                 tx = self.transactions.charger_call(frame)
                 mirrored = self.id_tags.for_ha(frame)
-                self.id_tags.on_charger_call(frame)
                 if frame[2] == "BootNotification":
                     self.boot = frame
                     self.statuses.clear()
@@ -377,21 +324,17 @@ class Session:
                 self.mirror(mirrored, tx)
                 await self.primary_connection.send(raw)
             else:
-                pending = self.pending.pop(frame[1], None)
-                if not pending:
-                    logger.warning("Ignoring unmatched charger reply")
-                    continue
-                backend, original_id, _, action = pending
-                wire_id = frame[1]
-                frame[1] = original_id
-                status = frame[2].get("status") if frame[0] == 3 and isinstance(frame[2], dict) else None
-                if backend is self.primary_connection:
-                    await backend.send(json.dumps(frame))
-                elif backend is self.secondary_connection:
-                    self.mirror(frame)
-                await self.commands.complete(
-                    wire_id, status if action == "RemoteStartTransaction" else None
-                )
+                self.commands.complete(frame)
+
+    def reply_to_ha(self, socket, frame):
+        # Avoid blocking command replies behind a mirrored MeterValues that
+        # is still waiting for HA's StartTransaction confirmation.
+        if socket is self.secondary_connection and self.ha_replies is not None:
+            try:
+                self.ha_replies.put_nowait((frame, None))
+            except asyncio.QueueFull:
+                logger.warning("HA stopped reading replies, reconnecting secondary")
+                socket.transport.abort()
 
     async def from_backend(self, socket, primary):
         async for frame, raw in messages(socket, "primary" if primary else "HA"):
@@ -399,17 +342,11 @@ class Session:
                 # CALLRESULT/CALLERROR for charger-originated calls: never queued.
                 self.transactions.reply(frame, primary=primary)
                 if primary:
+                    self.id_tags.primary_reply(frame)
                     await self.ws.send(raw)
                 elif self.boot and frame[1] == self.boot[1]:
                     self.boot = None
                 continue
-            if not primary and not self.transactions.translate_command(frame):
-                await socket.send(json.dumps([3, frame[1], {"status": "Rejected"}]))
-                continue
-            # Rewrite HA RemoteStart idTag before the frame is queued/sent.
-            self.id_tags.on_remote_start(frame, primary=primary)
-            # A CALL id is only unique on its own connection. Keep a separate
-            # namespace on the charger, including after HA reconnects.
             await self.commands.submit(socket, frame, primary=primary)
 
     async def send_to_ha(self, socket, queue):
@@ -426,6 +363,7 @@ class Session:
             try:
                 async with self.connect(False) as socket:
                     self.secondary_connection = socket
+                    self.ha_replies = asyncio.Queue(maxsize=64)
                     logger.info("Connected to secondary")
                     if self.outbox is None:
                         # Resynchronise current state, never replay commands or
@@ -436,15 +374,15 @@ class Session:
                         for status in list(self.statuses.values()):
                             await socket.send(json.dumps(status))
                     await run_until_first(
-                        self.from_backend(socket, False), self.send_to_ha(socket, self.outbox)
+                        self.from_backend(socket, False), self.send_to_ha(socket, self.outbox),
+                        self.send_to_ha(socket, self.ha_replies)
                     )
                 logger.warning("Secondary disconnected")
             except Exception as exc:
                 logger.warning("Secondary unavailable (%s)", exc)
             finally:
-                await self.commands.discard(secondary_only=True)
-                self.pending = {key: entry for key, entry in self.pending.items()
-                                if entry[0] is not self.secondary_connection}
+                self.commands.ha_disconnected()
+                self.ha_replies = None
                 self.secondary_connection = None
                 self.outbox = None
                 self.transactions.disconnected(secondary_only=True)

@@ -124,8 +124,12 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         await self.ha.connections[0].close()
         await self.ha.wait_until(lambda: len(self.ha.connections) == 2, "HA reconnect")
         await self.ha.connections[1].send(command)
-        new = await receive(charger)
+        # HA has reconnected, but the charger is still answering the old call.
+        with self.assertRaises(asyncio.TimeoutError):
+            await asyncio.wait_for(charger.recv(), timeout=0.1)
         await charger.send(json.dumps([3, old[1], {"stale": True}]))
+        new = await receive(charger)
+        self.assertNotEqual(new[1], old[1])
         for raw in ("oops", "[2]", '[2, "x", "Heartbeat"]', '[3, "x", null]', b"\xff"):
             await charger.send(raw)
         await charger.send(json.dumps([3, new[1], {}]))

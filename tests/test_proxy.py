@@ -686,12 +686,13 @@ def check_render_and_repo(render, module) -> None:
     if "primary_auth_password" in options:
         fail("a default password was committed")
     schema = config["schema"]
-    for key in ("primary_cp_id", "secondary_cp_id", "secondary_url", "primary_url",
-                "ha_remote_start_id_tag"):
+    for key in ("primary_cp_id", "secondary_cp_id", "secondary_url", "primary_url"):
         if schema[key] != "str":
             fail(f"{key} schema is {schema[key]!r}, expected str")
     if schema["primary_auth_password"] != "password?" or schema["secondary_auth_password"] != "password?":
         fail("primary password is not an optional password field")
+    if schema["ha_remote_start_id_tag"] != "password?":
+        fail("HA remote start tag must be an optional masked field")
     text_with_tag, _ = render.render({**defaults, "ha_remote_start_id_tag": "TESTTAG01"})
     if "ha_remote_start_id_tag = TESTTAG01" not in text_with_tag:
         fail("ha_remote_start_id_tag was not written to the ini")
@@ -721,6 +722,7 @@ def check_render_and_repo(render, module) -> None:
         "SSL_CERT_FILE",
         "ocpp-2w-proxy.py",
         "transactions.py",
+        "id_tags.py",
     ):
         if needle not in dockerfile:
             fail(f"Dockerfile is missing {needle}")
