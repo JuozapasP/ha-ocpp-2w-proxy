@@ -8,7 +8,7 @@ Elinta HomeBox Slim  ── ws://<HA_IP>:9100/<CHARGER_ID> ──►  Proxy
                                                            └─► Home Assistant OCPP (port 9000)
 ```
 
-**Circle Link remains the authority for charging.** Only its replies reach the charger. Both backends can issue commands. The proxy matches their different transaction IDs so Home Assistant can track energy and send remote stop or transaction-specific charging profiles. WebSocket pings to the Elinta are disabled.
+**Circle Link remains the authority for charging.** Only its replies reach the charger. Both backends can issue commands; CSMS→charger calls are serialized with Circle Link preferred. Optional `ha_remote_start_id_tag` rewrites Home Assistant remote-start tags so Circle Link can authorize them. The proxy matches their different transaction IDs so Home Assistant can track energy and send remote stop or transaction-specific charging profiles. WebSocket pings to the Elinta are disabled.
 
 ## Install or update
 

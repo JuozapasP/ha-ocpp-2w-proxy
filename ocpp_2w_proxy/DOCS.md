@@ -27,6 +27,7 @@ primary_url: "wss://ocpp.circlelink.app/"
 primary_cp_id: "<YOUR_CIRCLELINK_ID>"
 secondary_url: "ws://homeassistant:9000/"
 secondary_cp_id: "<CHARGER_ID>"
+ha_remote_start_id_tag: ""
 log_level: info
 ```
 
@@ -38,6 +39,7 @@ log_level: info
 | `primary_url` | Defaults to `wss://ocpp.circlelink.app/`. Enter only a base URL, as for the secondary. |
 | `primary_auth_password` | Leave empty unless Circle Link requires HTTP Basic authentication. The username is `primary_cp_id`. |
 | `secondary_auth_password` | If the HA OCPP integration requires an authorization key, enter it here. The username is `secondary_cp_id`. Leave empty to pass the charger's existing Authorization header to HA, if present. |
+| `ha_remote_start_id_tag` | Optional. A Circle Link–known RFID/idTag (max 20 characters). When set, Home Assistant `RemoteStartTransaction` calls replace HA's random idTag with this value on the way to the charger, and map it back for HA on `Authorize` / `StartTransaction` / `StopTransaction`. Leave empty to disable. Do not put personal tags in shared configs or public issues. |
 | `listen_port` | Keep at 9100. To use a different LAN port change the **host** port under **Network** and use that port in the charger URL. |
 | `log_level` | `info` shows connection events and charge point IDs. `debug` also shows payloads, including meter values and RFID tags. Use `warning` or `error` for quieter logs. |
 
@@ -64,6 +66,8 @@ Save, start the app and enable **Start on boot**. If the log says a setting is e
 ## How traffic and recovery work
 
 - The charger sees only Circle Link's replies and errors. HA's answers to charger calls are consumed by the proxy. The proxy gives backend commands unique IDs on the charger socket and restores each original ID on the way back.
+- CSMS→charger `CALL` frames are serialized: at most one is in flight at a time. Circle Link commands are preferred over Home Assistant when both are waiting. Up to 10 commands may wait; further commands get an OCPP `CallError`. If the charger does not answer within 15 seconds the originating backend also gets a `CallError` and the next command is sent. Charger→CSMS calls (`Authorize`, `StartTransaction`, `Heartbeat`, and so on) and all `CALLRESULT` / `CALLERROR` responses are never queued, so the charger can authorize while a command is outstanding.
+- When `ha_remote_start_id_tag` is set, only secondary-initiated `RemoteStartTransaction` calls rewrite `idTag`. The mapping is cleared when the transaction stops, the remote start is rejected or times out, the mapping expires unused, or the charger disconnects.
 - On `StartTransaction` the two central systems may assign different transaction IDs. The proxy translates `MeterValues` and `StopTransaction` for HA and translates HA's `RemoteStopTransaction` and transaction-specific `SetChargingProfile` for the charger. Circle Link sees the charger's original calls.
 - Active ID pairs are saved in `/data/transactions.json` for recovery across app restarts. The file contains connector numbers, numeric transaction IDs and a fingerprint of the charger and backend configuration. It excludes passwords, RFID tags and message bodies. Changing the incoming ID, backend URLs or backend IDs prevents reuse of the saved pairs.
 - A slow or offline HA connection does not block Circle Link. The proxy retries every five seconds. Within the same charger session it resends a missed boot notification and the most recent status per connector. It does not backfill a history of transactions or meter readings. Events during an outage can be lost.

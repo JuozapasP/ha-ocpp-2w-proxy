@@ -92,6 +92,23 @@ def _password(options: dict, key: str, cp_id: str) -> str:
     return value
 
 
+def _id_tag(options: dict, key: str) -> str:
+    """Optional OCPP 1.6 idTag (CiString20). Empty disables HA remote-start rewrite."""
+    value = options.get(key, "")
+    if value is None or value == "":
+        return ""
+    if not isinstance(value, str):
+        raise SystemExit(f"{key} must be text")
+    tag = value.strip()
+    if not tag:
+        return ""
+    if not tag.isprintable() or any(char.isspace() for char in tag):
+        raise SystemExit(f"{key} must be a single printable idTag without whitespace")
+    if len(tag) > 20:
+        raise SystemExit(f"{key} must be at most 20 characters (OCPP 1.6 idTag)")
+    return tag
+
+
 def render(options: dict) -> tuple[str, bool]:
     """Return (ini_text, primary_auth_enabled)."""
     try:
@@ -120,6 +137,7 @@ def render(options: dict) -> tuple[str, bool]:
 
     password = _password(options, "primary_auth_password", primary_cp_id)
     secondary_password = _password(options, "secondary_auth_password", secondary_cp_id)
+    ha_remote_start_id_tag = _id_tag(options, "ha_remote_start_id_tag")
 
     parser = configparser.ConfigParser(interpolation=None)
     parser["logging"] = {
@@ -139,6 +157,7 @@ def render(options: dict) -> tuple[str, bool]:
         "server_cp_id": primary_cp_id,
         "secondary_server": secondary_url,
         "secondary_cp_id": secondary_cp_id,
+        "ha_remote_start_id_tag": ha_remote_start_id_tag,
         "upstream_ping_interval": "20",
         "upstream_ping_timeout": "20",
     }

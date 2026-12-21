@@ -33,6 +33,12 @@ configuration:
     description: >-
       If you set an authorization key for this charger in the Home Assistant
       OCPP integration, enter it here. Use wss:// to encrypt the connection.
+  ha_remote_start_id_tag:
+    name: HA remote-start idTag
+    description: >-
+      Optional. When Home Assistant sends RemoteStartTransaction with a random
+      idTag, rewrite it to this Circle Link–known tag before the charger sees
+      it. Leave empty to forward HA's idTag unchanged. Max 20 characters.
   log_level:
     name: Log level
     description: How much detail to write to the add-on log.
